@@ -13,7 +13,7 @@ from neatsprint_lib.errors import ApiError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from neatsprint_monitoring.db.models import Screenshot
+from neatsprint_monitoring.db.models import Device, Screenshot
 
 router = APIRouter(prefix="/internal", tags=["internal"])
 AdminSession = Annotated[AsyncSession, Depends(get_session)]
@@ -30,6 +30,31 @@ async def _service_guard(
 
 
 ServiceDep = Annotated[None, Depends(_service_guard)]
+
+
+@router.get("/devices/{device_id}", summary="Internal device key lookup")
+async def internal_device(
+    device_id: UUID,
+    _: ServiceDep,
+    request: Request,
+    session: AdminSession,
+) -> JSONResponse:
+    device = await session.get(Device, device_id)
+    if device is None:
+        raise ApiError(404, "not_found", "Device not found.")
+    return JSONResponse(
+        {
+            "data": {
+                "id": str(device.id),
+                "tenant_id": str(device.tenant_id),
+                "user_id": str(device.user_id),
+                "name": device.name,
+                "platform": device.platform,
+                "public_key": device.public_key,
+                "status": device.status,
+            }
+        }
+    )
 
 
 @router.get("/screenshots", summary="Internal paginated screenshot facts")
