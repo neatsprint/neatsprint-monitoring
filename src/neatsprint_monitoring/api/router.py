@@ -474,12 +474,21 @@ async def upload_screenshot(
     if device.user_id != principal.user_id or device.status != "ACTIVE":
         raise ApiError(403, "permission_denied", "That device cannot upload captures.")
     monitor_session = await _monitor_session(session, principal.tenant_id, session_id)
-    if monitor_session.user_id != principal.user_id or monitor_session.state != "ACTIVE":
-        raise ApiError(403, "permission_denied", "That monitoring session is not active.")
+    if monitor_session.user_id != principal.user_id or monitor_session.state not in (
+        "ACTIVE",
+        "STOPPED",
+    ):
+        raise ApiError(
+            403,
+            "permission_denied",
+            "That monitoring session is closed for uploads.",
+        )
     now = _now()
     captured = captured_at if captured_at.tzinfo else captured_at.replace(tzinfo=UTC)
-    if captured > now + timedelta(seconds=60) or captured < monitor_session.started_at - timedelta(
-        minutes=5
+    # Captures queued offline remain valid until shortly after the session stopped.
+    upper_bound = monitor_session.ended_at or now
+    if captured > upper_bound + timedelta(seconds=60) or captured < (
+        monitor_session.started_at - timedelta(minutes=5)
     ):
         raise ApiError(422, "validation_failed", "The capture time is outside the session.")
     content_type = file.content_type or "application/octet-stream"
