@@ -23,4 +23,4 @@ class Heartbeat(BaseModel):
 
 
 class DeviceCommandRequest(BaseModel):
-    type: str = Field(pattern="^(SUSPEND|REVOKE|WIPE)$")
+    type: str = Field(pattern="^(SUSPEND|RESUME|REVOKE|WIPE)$")

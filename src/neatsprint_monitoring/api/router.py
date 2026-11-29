@@ -244,6 +244,24 @@ async def suspend_device(
     return JSONResponse(envelope(request, _device_payload(device)))
 
 
+@router.post("/devices/{device_id}/resume", summary="Resume a suspended device")
+async def resume_device(
+    device_id: UUID,
+    principal: DeviceManage,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    device = await _device(session, principal.tenant_id, device_id)
+    if device.status == "REVOKED":
+        raise ApiError(409, "device_revoked", "A revoked device cannot be resumed.")
+    device.status = "ACTIVE"
+    _queue_command(
+        session, tenant_id=principal.tenant_id, device_id=device.id, command_type="RESUME"
+    )
+    await session.commit()
+    return JSONResponse(envelope(request, _device_payload(device)))
+
+
 @router.delete("/devices/{device_id}", summary="Revoke a device")
 async def revoke_device(
     device_id: UUID,
