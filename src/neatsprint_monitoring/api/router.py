@@ -13,6 +13,11 @@ from neatsprint_lib.auth import Principal, get_principal, require_permission
 from neatsprint_lib.db import get_tenant_session
 from neatsprint_lib.errors import ApiError
 from neatsprint_lib.events import enqueue
+from neatsprint_lib.idempotency import (
+    fingerprint_values,
+    remember_response,
+    replay_if_seen,
+)
 from neatsprint_lib.ids import new_id
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -463,7 +468,7 @@ async def upload_screenshot(
     height: Annotated[int, Form(ge=1, le=20000)],
     display_index: Annotated[int, Form(ge=0, le=16)] = 0,
     file: UploadFile = File(...),
-) -> JSONResponse:
+) -> Response:
     settings = request.app.state.settings
     device = await _device(session, principal.tenant_id, device_id)
     if device.user_id != principal.user_id or device.status != "ACTIVE":
@@ -484,6 +489,21 @@ async def upload_screenshot(
     validate_upload(body, content_type, max_bytes=settings.screenshot_max_bytes)
     await virus_scan(settings, body)
     content_hash = hashlib.sha256(body).hexdigest()
+    replay = await replay_if_seen(
+        request,
+        principal,
+        fingerprint=fingerprint_values(
+            session_id,
+            device_id,
+            captured.isoformat(),
+            width,
+            height,
+            display_index,
+            content_hash,
+        ),
+    )
+    if replay is not None:
+        return replay
     existing = (
         await session.execute(
             select(Screenshot).where(
@@ -494,7 +514,9 @@ async def upload_screenshot(
         )
     ).scalar_one_or_none()
     if existing is not None:
-        return JSONResponse(envelope(request, _shot_payload(existing, now=now)))
+        response = JSONResponse(envelope(request, _shot_payload(existing, now=now)))
+        await remember_response(request, response)
+        return response
 
     day_start = datetime.combine(now.date(), time.min, tzinfo=UTC)
     count = (
@@ -537,7 +559,11 @@ async def upload_screenshot(
     )
     session.add(screenshot)
     await session.commit()
-    return JSONResponse(envelope(request, _shot_payload(screenshot, now=now)), status_code=201)
+    response = JSONResponse(
+        envelope(request, _shot_payload(screenshot, now=now)), status_code=201
+    )
+    await remember_response(request, response)
+    return response
 
 
 @router.get("/screenshots/mine", summary="My screenshots")
