@@ -10,10 +10,18 @@ from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 from neatsprint_lib.db import bind_tenant, get_session
 from neatsprint_lib.errors import ApiError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from neatsprint_monitoring.db.models import Device, Screenshot
+from neatsprint_monitoring.db.models import (
+    ActivityHeartbeat,
+    Device,
+    DeviceCommand,
+    MonitoringSession,
+    Screenshot,
+    ScreenshotView,
+)
+from neatsprint_monitoring.services import storage
 
 router = APIRouter(prefix="/internal", tags=["internal"])
 AdminSession = Annotated[AsyncSession, Depends(get_session)]
@@ -57,21 +65,112 @@ async def internal_device(
     )
 
 
+@router.post("/users/{user_id}/erase", summary="Purge a user's monitoring data (GDPR)")
+async def internal_erase_user(
+    user_id: UUID,
+    tenant_id: UUID,
+    _: ServiceDep,
+    request: Request,
+    session: AdminSession,
+) -> JSONResponse:
+    """Destroy captures and monitoring metadata for one user at tenant request."""
+    bind_tenant(session, tenant_id)
+    settings = request.app.state.settings
+    screenshots = list(
+        (
+            await session.execute(
+                select(Screenshot).where(
+                    Screenshot.tenant_id == tenant_id,
+                    Screenshot.user_id == user_id,
+                )
+            )
+        ).scalars()
+    )
+    blobs = 0
+    for shot in screenshots:
+        if shot.state != "DELETED" and shot.storage_key:
+            # Blob deletion is fail-fast: rows stay so the job can be retried.
+            storage.delete(settings, shot.storage_key)
+            blobs += 1
+    screenshot_ids = [shot.id for shot in screenshots]
+    if screenshot_ids:
+        await session.execute(
+            delete(ScreenshotView).where(ScreenshotView.screenshot_id.in_(screenshot_ids))
+        )
+    sessions = list(
+        (
+            await session.execute(
+                select(MonitoringSession.id).where(
+                    MonitoringSession.tenant_id == tenant_id,
+                    MonitoringSession.user_id == user_id,
+                )
+            )
+        ).scalars()
+    )
+    if sessions:
+        await session.execute(
+            delete(ActivityHeartbeat).where(ActivityHeartbeat.session_id.in_(sessions))
+        )
+    devices = list(
+        (
+            await session.execute(
+                select(Device.id).where(
+                    Device.tenant_id == tenant_id,
+                    Device.user_id == user_id,
+                )
+            )
+        ).scalars()
+    )
+    if devices:
+        await session.execute(
+            delete(DeviceCommand).where(DeviceCommand.device_id.in_(devices))
+        )
+    if screenshot_ids:
+        await session.execute(
+            delete(Screenshot).where(Screenshot.id.in_(screenshot_ids))
+        )
+    if sessions:
+        await session.execute(
+            delete(MonitoringSession).where(MonitoringSession.id.in_(sessions))
+        )
+    if devices:
+        await session.execute(delete(Device).where(Device.id.in_(devices)))
+    await session.commit()
+    summary = (
+        f"{len(screenshot_ids)} captures, {len(sessions)} sessions, "
+        f"{len(devices)} devices"
+    )
+    return JSONResponse(
+        {
+            "data": {
+                "user_id": str(user_id),
+                "screenshots": len(screenshot_ids),
+                "blobs_deleted": blobs,
+                "sessions": len(sessions),
+                "devices": len(devices),
+                "summary": summary,
+            }
+        }
+    )
+
+
 @router.get("/screenshots", summary="Internal paginated screenshot facts")
 async def internal_screenshots(
     tenant_id: UUID,
     _: ServiceDep,
     request: Request,
     session: AdminSession,
+    user_id: UUID | None = Query(default=None),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
 ) -> JSONResponse:
     bind_tenant(session, tenant_id)
+    query = select(Screenshot).where(Screenshot.tenant_id == tenant_id)
+    if user_id is not None:
+        query = query.where(Screenshot.user_id == user_id)
     rows = (
         await session.execute(
-            select(Screenshot)
-            .where(Screenshot.tenant_id == tenant_id)
-            .order_by(Screenshot.captured_at, Screenshot.id)
+            query.order_by(Screenshot.captured_at, Screenshot.id)
             .offset(offset)
             .limit(limit)
         )
