@@ -175,6 +175,18 @@ async def ping() -> dict[str, str]:
     return {"ping": "pong", "service": "monitoring"}
 
 
+def _ensure_device_reusable(device: Device) -> None:
+    """An admin suspension or revocation must not be undone by signing in again."""
+    if device.status == "REVOKED":
+        raise ApiError(
+            403, "device_revoked", "This device was revoked. Contact your administrator."
+        )
+    if device.status == "SUSPENDED":
+        raise ApiError(
+            403, "device_suspended", "This device is suspended. Contact your administrator."
+        )
+
+
 @router.post("/devices", status_code=201, summary="Register a device")
 async def register_device(
     payload: DeviceRegister, principal: CurrentPrincipal, request: Request, session: SessionDep
@@ -190,12 +202,12 @@ async def register_device(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        _ensure_device_reusable(existing)
         existing.name = payload.name
         existing.platform = payload.platform
         existing.public_key = payload.public_key
         existing.status = "ACTIVE"
         existing.revoked_at = None
-        existing.wipe_requested_at = None
         existing.last_seen_at = _now()
         await session.commit()
         return JSONResponse(envelope(request, _device_payload(existing)))

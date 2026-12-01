@@ -5,9 +5,10 @@ from uuid import uuid4
 
 import pytest
 from cryptography.exceptions import InvalidTag
+from neatsprint_lib.errors import ApiError
 
-from neatsprint_monitoring.api.router import _shot_payload
-from neatsprint_monitoring.db.models import Screenshot
+from neatsprint_monitoring.api.router import _ensure_device_reusable, _shot_payload
+from neatsprint_monitoring.db.models import Device, Screenshot
 from neatsprint_monitoring.services import crypto
 from neatsprint_monitoring.services.jobs import promote_available
 
@@ -39,6 +40,34 @@ def _screenshot(**overrides: object) -> Screenshot:
     }
     values.update(overrides)
     return Screenshot(**values)
+
+
+def _device(status: str) -> Device:
+    return Device(
+        tenant_id=uuid4(),
+        user_id=uuid4(),
+        name="LAB",
+        platform="WINDOWS",
+        public_key="key",
+        fingerprint_hash="hash",
+        status=status,
+    )
+
+
+def test_revoked_device_cannot_reregister() -> None:
+    with pytest.raises(ApiError) as error:
+        _ensure_device_reusable(_device("REVOKED"))
+    assert error.value.code == "device_revoked"
+
+
+def test_suspended_device_cannot_reregister() -> None:
+    with pytest.raises(ApiError) as error:
+        _ensure_device_reusable(_device("SUSPENDED"))
+    assert error.value.code == "device_suspended"
+
+
+def test_active_device_can_reregister() -> None:
+    _ensure_device_reusable(_device("ACTIVE"))
 
 
 def test_envelope_round_trip() -> None:
