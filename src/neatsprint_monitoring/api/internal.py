@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import secrets
-from typing import Annotated
+from datetime import UTC, datetime
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 from neatsprint_lib.db import bind_tenant, get_session
 from neatsprint_lib.errors import ApiError
+from neatsprint_lib.ids import new_id
+from pydantic import BaseModel
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,6 +41,68 @@ async def _service_guard(
 
 
 ServiceDep = Annotated[None, Depends(_service_guard)]
+
+
+class InternalCommandCreate(BaseModel):
+    """Commands another service may queue for a device (`P2-T11`)."""
+
+    type: Literal["STOP_TIMER"]
+
+
+@router.post(
+    "/devices/{device_id}/commands",
+    status_code=201,
+    summary="Queue a command for a device (internal)",
+)
+async def internal_queue_command(
+    device_id: UUID,
+    payload: InternalCommandCreate,
+    tenant_id: UUID,
+    _: ServiceDep,
+    request: Request,
+    session: AdminSession,
+) -> JSONResponse:
+    """Queue `STOP_TIMER` for the desktop agent that owns the worklog session.
+
+    The worklog service calls this after checking the caller owns the open session. A pending
+    command of the same type is reused, so a double tap on the phone stops the timer once.
+    """
+    device = await session.get(Device, device_id)
+    if device is None or device.tenant_id != tenant_id:
+        raise ApiError(404, "not_found", "Device not found.")
+    existing = (
+        await session.execute(
+            select(DeviceCommand).where(
+                DeviceCommand.tenant_id == tenant_id,
+                DeviceCommand.device_id == device_id,
+                DeviceCommand.type == payload.type,
+                DeviceCommand.status == "PENDING",
+            )
+        )
+    ).scalar_one_or_none()
+    command = existing
+    if command is None:
+        command = DeviceCommand(
+            id=new_id(),
+            tenant_id=tenant_id,
+            device_id=device_id,
+            type=payload.type,
+            status="PENDING",
+            created_at=datetime.now(tz=UTC),
+        )
+        session.add(command)
+        await session.commit()
+    return JSONResponse(
+        {
+            "data": {
+                "id": str(command.id),
+                "type": command.type,
+                "status": command.status,
+                "deduplicated": existing is not None,
+            }
+        },
+        status_code=201,
+    )
 
 
 @router.get("/devices/{device_id}", summary="Internal device key lookup")
