@@ -49,6 +49,15 @@ class InternalCommandCreate(BaseModel):
     type: Literal["STOP_TIMER"]
 
 
+def _require_device_owner(
+    device: Device | None, *, tenant_id: UUID, user_id: UUID
+) -> Device:
+    """A device is addressable only by its own tenant **and** its own user."""
+    if device is None or device.tenant_id != tenant_id or device.user_id != user_id:
+        raise ApiError(404, "not_found", "Device not found.")
+    return device
+
+
 @router.post(
     "/devices/{device_id}/commands",
     status_code=201,
@@ -58,18 +67,19 @@ async def internal_queue_command(
     device_id: UUID,
     payload: InternalCommandCreate,
     tenant_id: UUID,
+    user_id: UUID,
     _: ServiceDep,
     request: Request,
     session: AdminSession,
 ) -> JSONResponse:
     """Queue `STOP_TIMER` for the desktop agent that owns the worklog session.
 
-    The worklog service calls this after checking the caller owns the open session. A pending
-    command of the same type is reused, so a double tap on the phone stops the timer once.
+    The worklog service calls this after checking the caller owns the open session; the device
+    must belong to the same tenant **and** the same user, so a phone can only command its own
+    machines. A pending command of the same type is reused, so a double tap stops the timer once.
     """
     device = await session.get(Device, device_id)
-    if device is None or device.tenant_id != tenant_id:
-        raise ApiError(404, "not_found", "Device not found.")
+    _require_device_owner(device, tenant_id=tenant_id, user_id=user_id)
     existing = (
         await session.execute(
             select(DeviceCommand).where(
