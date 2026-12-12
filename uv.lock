@@ -451,8 +451,8 @@ wheels = [
 
 [[package]]
 name = "neatsprint-lib"
-version = "0.8.1"
-source = { git = "https://github.com/neatsprint/neatsprint-lib?rev=v0.8.1#3df88f1d87456ee486ac24e61999bb08a6fe9719" }
+version = "0.9.0"
+source = { git = "https://github.com/neatsprint/neatsprint-lib?rev=v0.9.0#75d31772eb2df0ed83fb217157086642e7611eb3" }
 dependencies = [
     { name = "asyncpg" },
     { name = "fastapi" },
@@ -496,7 +496,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.0,<51.0" },
     { name = "fastapi", specifier = ">=0.115.0,<1.0" },
     { name = "httpx", specifier = ">=0.27.0,<1.0" },
-    { name = "neatsprint-lib", git = "https://github.com/neatsprint/neatsprint-lib?rev=v0.8.1" },
+    { name = "neatsprint-lib", git = "https://github.com/neatsprint/neatsprint-lib?rev=v0.9.0" },
     { name = "python-multipart", specifier = ">=0.0.9,<1.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0,<1.0" },
 ]

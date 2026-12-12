@@ -17,8 +17,8 @@ from neatsprint_lib.events import run_relay
 from neatsprint_lib.logging import configure_logging
 
 from neatsprint_monitoring.api.internal import router as internal_router
-from neatsprint_monitoring.api.purge_api import router as purge_router
 from neatsprint_monitoring.api.router import router
+from neatsprint_monitoring.api.tenancy_api import router as purge_router
 from neatsprint_monitoring.services.jobs import run_privacy_jobs
 from neatsprint_monitoring.settings import settings
 
