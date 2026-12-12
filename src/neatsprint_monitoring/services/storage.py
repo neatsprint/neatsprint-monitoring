@@ -60,3 +60,20 @@ def get(settings: Settings, key: str) -> bytes:
         return bytes(response["Body"].read())
     except (BotoCoreError, ClientError) as exc:
         raise ApiError(404, "not_found", "Capture not found.") from exc
+
+def purge_prefix(settings: Settings, prefix: str) -> int:
+    """Delete every object under one tenant prefix. Returns the number removed."""
+    client = _client(settings)
+    removed = 0
+    try:
+        paginator = client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=settings.s3_bucket, Prefix=prefix):
+            keys = [{"Key": item["Key"]} for item in page.get("Contents", [])]
+            if keys:
+                client.delete_objects(
+                    Bucket=settings.s3_bucket, Delete={"Objects": keys, "Quiet": True}
+                )
+                removed += len(keys)
+    except (BotoCoreError, ClientError) as exc:
+        raise ApiError(503, "dependency_unavailable", "Could not purge stored captures.") from exc
+    return removed
