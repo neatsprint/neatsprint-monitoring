@@ -42,7 +42,7 @@ from neatsprint_monitoring.db.models import (
     Screenshot,
     ScreenshotView,
 )
-from neatsprint_monitoring.services import capture_lease, crypto, storage, worklog
+from neatsprint_monitoring.services import agent_policy, capture_lease, crypto, storage, worklog
 from neatsprint_monitoring.services.team_scope import scope_for_user
 from neatsprint_monitoring.services.upload_guard import validate_upload, virus_scan
 
@@ -77,6 +77,15 @@ def _device_payload(device: Device) -> dict[str, object]:
         "status": device.status,
         "fingerprint_hash": device.fingerprint_hash,
         "last_seen_at": device.last_seen_at.isoformat() if device.last_seen_at else None,
+        "last_heartbeat_at": (
+            device.last_heartbeat_at.isoformat() if device.last_heartbeat_at else None
+        ),
+        "agent_version": device.agent_version,
+        "policy_state": device.policy_state,
+        "policy_checked_at": (
+            device.policy_checked_at.isoformat() if device.policy_checked_at else None
+        ),
+        "trust_level": device.trust_level or "STANDARD",
         "revoked_at": device.revoked_at.isoformat() if device.revoked_at else None,
         "wipe_requested_at": (
             device.wipe_requested_at.isoformat() if device.wipe_requested_at else None
@@ -350,6 +359,8 @@ async def register_device(
         existing.status = "ACTIVE"
         existing.revoked_at = None
         existing.last_seen_at = _now()
+        if payload.agent_version:
+            existing.agent_version = payload.agent_version
         await session.commit()
         return JSONResponse(envelope(request, _device_payload(existing)))
 
@@ -363,6 +374,8 @@ async def register_device(
         fingerprint_hash=fingerprint,
         status="ACTIVE",
         last_seen_at=_now(),
+        agent_version=payload.agent_version,
+        trust_level="STANDARD",
     )
     session.add(device)
     await session.commit()
@@ -403,6 +416,22 @@ async def issue_capture_lease(
         raise ApiError(403, "permission_denied", "That device cannot obtain a capture lease.")
     settings = request.app.state.settings
     now = _now()
+    agent_policy_decision = await agent_policy.fetch_policy(
+        request, principal.tenant_id, device.agent_version
+    )
+    device.last_seen_at = now
+    await agent_policy.apply_device_policy(
+        session,
+        request,
+        principal=principal,
+        device=device,
+        action="monitor.capture_lease",
+        decision=agent_policy_decision,
+        now=now,
+    )
+    if not agent_policy_decision.allowed:
+        await session.commit()
+        raise agent_policy.upgrade_error(agent_policy_decision)
     active = (
         await session.execute(
             select(CaptureLease)
@@ -588,6 +617,29 @@ async def start_monitoring(
         device = await _device(session, principal.tenant_id, payload.device_id)
         if device.user_id != principal.user_id or device.status != "ACTIVE":
             raise ApiError(403, "permission_denied", "That device is not active for you.")
+        now = _now()
+        decision = await agent_policy.fetch_policy(
+            request,
+            principal.tenant_id,
+            payload.agent_version or device.agent_version,
+        )
+        device.last_seen_at = now
+        if payload.platform:
+            device.platform = payload.platform.upper()
+        await agent_policy.apply_device_policy(
+            session,
+            request,
+            principal=principal,
+            device=device,
+            action="monitor.session.start",
+            decision=decision,
+            now=now,
+        )
+        if not decision.allowed:
+            await session.commit()
+            raise agent_policy.upgrade_error(decision)
+    else:
+        decision = None
     existing = (
         await session.execute(
             select(MonitoringSession).where(
@@ -597,7 +649,8 @@ async def start_monitoring(
         )
     ).scalar_one_or_none()
     if existing is not None:
-        return JSONResponse(envelope(request, _session_payload(existing)))
+        headers = {"X-Agent-Policy": decision.status} if decision is not None else None
+        return JSONResponse(envelope(request, _session_payload(existing)), headers=headers)
 
     monitor_session = MonitoringSession(
         id=new_id(),
@@ -610,7 +663,10 @@ async def start_monitoring(
     )
     session.add(monitor_session)
     await session.commit()
-    return JSONResponse(envelope(request, _session_payload(monitor_session)), status_code=201)
+    headers = {"X-Agent-Policy": decision.status} if decision is not None else None
+    return JSONResponse(
+        envelope(request, _session_payload(monitor_session)), status_code=201, headers=headers
+    )
 
 
 @router.post("/sessions/{session_id}/heartbeat", summary="Record an activity heartbeat")
@@ -624,12 +680,39 @@ async def heartbeat(
     monitor_session = await _monitor_session(session, principal.tenant_id, session_id)
     if monitor_session.user_id != principal.user_id or monitor_session.state != "ACTIVE":
         raise ApiError(403, "permission_denied", "That monitoring session is not active.")
+    now = _now()
+    decision: agent_policy.PolicyDecision | None = None
+    if monitor_session.device_id is not None:
+        device = await _device(session, principal.tenant_id, monitor_session.device_id)
+        if device.status == "REVOKED":
+            raise ApiError(403, "device_revoked", "This device was revoked.")
+        decision = await agent_policy.fetch_policy(
+            request,
+            principal.tenant_id,
+            payload.agent_version or device.agent_version,
+        )
+        device.last_seen_at = now
+        device.last_heartbeat_at = now
+        if payload.platform:
+            device.platform = payload.platform.upper()
+        await agent_policy.apply_device_policy(
+            session,
+            request,
+            principal=principal,
+            device=device,
+            action="monitor.session.heartbeat",
+            decision=decision,
+            now=now,
+        )
+        if not decision.allowed:
+            await session.commit()
+            raise agent_policy.upgrade_error(decision)
     session.add(
         ActivityHeartbeat(
             tenant_id=principal.tenant_id,
             session_id=monitor_session.id,
             user_id=principal.user_id,
-            recorded_at=_now(),
+            recorded_at=now,
             active_seconds=payload.active_seconds,
             idle_seconds=payload.idle_seconds,
             device_state=payload.device_state,
@@ -644,11 +727,13 @@ async def heartbeat(
             ).where(ActivityHeartbeat.session_id == monitor_session.id)
         )
     ).one()
+    headers = {"X-Agent-Policy": decision.status} if decision is not None else None
     return JSONResponse(
         envelope(
             request,
             {"active_seconds": int(totals[0]), "idle_seconds": int(totals[1])},
-        )
+        ),
+        headers=headers,
     )
 
 
@@ -1037,6 +1122,122 @@ async def manager_screenshots(
             request,
             [_shot_payload(row, now=now) for row in rows],
             view_audit=True,
+        )
+    )
+
+
+@router.get("/admin/devices", summary="Admin device inventory with agent policy state")
+async def admin_devices(
+    principal: DeviceManage,
+    request: Request,
+    session: SessionDep,
+    user_id: UUID | None = Query(default=None),
+    status: str | None = Query(default=None, pattern="^(ACTIVE|SUSPENDED|REVOKED)$"),
+) -> JSONResponse:
+    """Tenant device inventory: version, heartbeat, policy state, trust tier and gaps."""
+
+    query = select(Device).where(Device.tenant_id == principal.tenant_id)
+    if user_id is not None:
+        query = query.where(Device.user_id == user_id)
+    if status is not None:
+        query = query.where(Device.status == status)
+    devices = list(
+        (
+            await session.execute(
+                query.order_by(Device.created_at.desc()).limit(500)
+            )
+        ).scalars()
+    )
+    policy = await agent_policy.fetch_policy(request, principal.tenant_id, None)
+    items: list[dict[str, object]] = []
+    for device in devices:
+        gaps = list(
+            (
+                await session.execute(
+                    select(CaptureGap)
+                    .where(
+                        CaptureGap.tenant_id == principal.tenant_id,
+                        CaptureGap.device_id == device.id,
+                    )
+                    .order_by(CaptureGap.slot_time.desc())
+                    .limit(5)
+                )
+            ).scalars()
+        )
+        deletions = list(
+            (
+                await session.execute(
+                    select(CaptureDeletion)
+                    .where(
+                        CaptureDeletion.tenant_id == principal.tenant_id,
+                        CaptureDeletion.device_id == device.id,
+                    )
+                    .order_by(CaptureDeletion.slot_time.desc())
+                    .limit(5)
+                )
+            ).scalars()
+        )
+        gap_count = (
+            await session.execute(
+                select(func.count())
+                .select_from(CaptureGap)
+                .where(
+                    CaptureGap.tenant_id == principal.tenant_id,
+                    CaptureGap.device_id == device.id,
+                )
+            )
+        ).scalar_one()
+        deletion_count = (
+            await session.execute(
+                select(func.count())
+                .select_from(CaptureDeletion)
+                .where(
+                    CaptureDeletion.tenant_id == principal.tenant_id,
+                    CaptureDeletion.device_id == device.id,
+                )
+            )
+        ).scalar_one()
+        items.append(
+            {
+                **_device_payload(device),
+                "recent_gaps": [
+                    {
+                        "id": str(row.id),
+                        "lease_id": str(row.lease_id),
+                        "slot_index": row.slot_index,
+                        "slot_time": row.slot_time.isoformat(),
+                        "reason": row.reason,
+                    }
+                    for row in gaps
+                ],
+                "recent_deletions": [
+                    {
+                        "id": str(row.id),
+                        "lease_id": str(row.lease_id),
+                        "slot_index": row.slot_index,
+                        "slot_time": row.slot_time.isoformat(),
+                        "deleted_at": row.deleted_at.isoformat(),
+                        "request_source": row.request_source,
+                    }
+                    for row in deletions
+                ],
+                "gap_count": int(gap_count or 0),
+                "deletion_count": int(deletion_count or 0),
+            }
+        )
+    return JSONResponse(
+        envelope(
+            request,
+            {
+                "policy": {
+                    "tenant_min_version": policy.tenant_min_version,
+                    "enforce_agent_version": policy.enforce_tenant_version,
+                    "platform_min_version": policy.platform_min_version,
+                    "effective_min_version": policy.effective_min_version,
+                    "configured": policy.effective_min_version is not None,
+                },
+                "devices": items,
+            },
         )
     )
 

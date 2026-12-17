@@ -10,17 +10,22 @@ class DeviceRegister(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     platform: str = Field(pattern="^(WINDOWS|MACOS|LINUX)$")
     public_key: str = Field(min_length=32, max_length=4096)
+    agent_version: str | None = Field(default=None, max_length=32)
 
 
 class SessionStart(BaseModel):
     work_session_id: UUID
     device_id: UUID | None = None
+    agent_version: str | None = Field(default=None, max_length=32)
+    platform: str | None = Field(default=None, max_length=32)
 
 
 class Heartbeat(BaseModel):
     active_seconds: int = Field(default=0, ge=0, le=3600)
     idle_seconds: int = Field(default=0, ge=0, le=3600)
     device_state: str | None = Field(default=None, max_length=32)
+    agent_version: str | None = Field(default=None, max_length=32)
+    platform: str | None = Field(default=None, max_length=32)
 
 
 class DeviceCommandRequest(BaseModel):
