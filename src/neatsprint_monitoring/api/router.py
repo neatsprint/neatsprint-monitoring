@@ -19,16 +19,20 @@ from neatsprint_lib.idempotency import (
     replay_if_seen,
 )
 from neatsprint_lib.ids import new_id
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from neatsprint_monitoring import metrics
 from neatsprint_monitoring.api.schemas import (
+    CaptureDeletionIntentIn,
     DeviceRegister,
     Heartbeat,
     SessionStart,
 )
 from neatsprint_monitoring.db.models import (
     ActivityHeartbeat,
+    CaptureDeletion,
+    CaptureGap,
     CaptureLease,
     CaptureReceipt,
     DeletionAudit,
@@ -122,6 +126,94 @@ def _shot_payload(screenshot: Screenshot, *, now: datetime) -> dict[str, object]
             str(screenshot.client_capture_id) if screenshot.client_capture_id else None
         ),
     }
+
+
+def _tombstone_payload(row: CaptureDeletion) -> dict[str, object]:
+    return {
+        "id": str(row.id),
+        "lease_id": str(row.lease_id),
+        "slot_index": row.slot_index,
+        "slot_time": row.slot_time.isoformat(),
+        "client_id": str(row.client_id),
+        "screenshot_id": str(row.screenshot_id) if row.screenshot_id else None,
+        "deleted_at": row.deleted_at.isoformat(),
+        "request_source": row.request_source,
+        "blob_confirmed_deleted": row.blob_confirmed_deleted,
+        "embedding_confirmed_deleted": row.embedding_confirmed_deleted,
+    }
+
+
+def _gap_payload(row: CaptureGap) -> dict[str, object]:
+    return {
+        "id": str(row.id),
+        "lease_id": str(row.lease_id),
+        "device_id": str(row.device_id),
+        "slot_index": row.slot_index,
+        "slot_time": row.slot_time.isoformat(),
+        "reason": row.reason,
+    }
+
+
+async def _existing_tombstone(
+    session: AsyncSession, *, tenant_id: UUID, lease_id: UUID, slot_index: int
+) -> CaptureDeletion | None:
+    return (
+        await session.execute(
+            select(CaptureDeletion).where(
+                CaptureDeletion.tenant_id == tenant_id,
+                CaptureDeletion.lease_id == lease_id,
+                CaptureDeletion.slot_index == slot_index,
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def _cover_slot(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    lease_id: UUID,
+    slot_index: int,
+    slot_time: datetime,
+    user_id: UUID,
+    device_id: UUID,
+    client_id: UUID,
+    screenshot_id: UUID | None,
+    source: str,
+    signature: str,
+    now: datetime,
+) -> CaptureDeletion:
+    existing = await _existing_tombstone(
+        session, tenant_id=tenant_id, lease_id=lease_id, slot_index=slot_index
+    )
+    if existing is not None:
+        return existing
+    row = CaptureDeletion(
+        id=new_id(),
+        tenant_id=tenant_id,
+        lease_id=lease_id,
+        user_id=user_id,
+        device_id=device_id,
+        slot_index=slot_index,
+        client_id=client_id,
+        screenshot_id=screenshot_id,
+        slot_time=slot_time,
+        deleted_at=now,
+        request_source=source,
+        signature=signature,
+        blob_confirmed_deleted=True,
+        embedding_confirmed_deleted=True,
+    )
+    session.add(row)
+    await session.execute(
+        delete(CaptureGap).where(
+            CaptureGap.tenant_id == tenant_id,
+            CaptureGap.lease_id == lease_id,
+            CaptureGap.slot_index == slot_index,
+        )
+    )
+    metrics.CAPTURE_DELETIONS.labels(source=source).inc()
+    return row
 
 
 def _lease_payload(lease: CaptureLease) -> dict[str, object]:
@@ -865,6 +957,13 @@ async def upload_screenshot(
         )
         lease.chain_head_hash = verified.receipt_hash
         lease.receipt_count += 1
+        await session.execute(
+            delete(CaptureGap).where(
+                CaptureGap.tenant_id == principal.tenant_id,
+                CaptureGap.lease_id == lease.id,
+                CaptureGap.slot_index == (slot_index if slot_index is not None else 0),
+            )
+        )
     await session.commit()
     response = JSONResponse(
         envelope(request, _shot_payload(screenshot, now=now)), status_code=201
@@ -942,6 +1041,34 @@ async def manager_screenshots(
     )
 
 
+@router.get("/capture-gaps", summary="Manager capture gaps")
+async def manager_capture_gaps(
+    principal: MonitorView,
+    request: Request,
+    session: SessionDep,
+    user_id: UUID | None = Query(default=None),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
+) -> JSONResponse:
+    start, end = _range(from_date, to_date)
+    query = select(CaptureGap).where(
+        CaptureGap.tenant_id == principal.tenant_id,
+        CaptureGap.slot_time >= start,
+        CaptureGap.slot_time < end,
+    )
+    scoped = await _scoped_user_ids(request, principal)
+    if scoped is not None:
+        query = query.where(CaptureGap.user_id.in_(scoped))
+    if user_id is not None:
+        if scoped is not None and user_id not in scoped:
+            raise ApiError(404, "not_found", "User not found in your scope.")
+        query = query.where(CaptureGap.user_id == user_id)
+    rows = (
+        await session.execute(query.order_by(CaptureGap.slot_time.desc()).limit(200))
+    ).scalars()
+    return JSONResponse(envelope(request, [_gap_payload(row) for row in rows]))
+
+
 @router.get("/screenshots/{screenshot_id}/content", summary="Decrypted screenshot bytes")
 async def screenshot_content(
     screenshot_id: UUID,
@@ -983,6 +1110,119 @@ async def screenshot_content(
     )
     await session.commit()
     return Response(content=plaintext, media_type=screenshot.content_type or "image/png")
+
+
+@router.post(
+    "/capture-deletions",
+    status_code=201,
+    summary="Record a signed capture deletion intent for a lease slot",
+)
+async def submit_capture_deletion(
+    payload: CaptureDeletionIntentIn,
+    principal: TimerPerm,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    """Write a tombstone even when the slot's blob was never uploaded (ADR-049)."""
+
+    if principal.device_id is None:
+        raise ApiError(403, "device_required", "A device-bound session is required.")
+    device = await _device(session, principal.tenant_id, principal.device_id)
+    if device.user_id != principal.user_id or device.status != "ACTIVE":
+        raise ApiError(403, "permission_denied", "That device cannot delete captures.")
+    lease = await _capture_lease(
+        session,
+        tenant_id=principal.tenant_id,
+        lease_id=payload.lease_id,
+        device=device,
+    )
+    _, scheduled, _ = capture_lease.validate_deletion_intent(
+        lease,
+        tenant_id=principal.tenant_id,
+        device_id=device.id,
+        user_id=principal.user_id,
+        public_key_b64=device.public_key,
+        slot_index=payload.slot_index,
+        client_id=payload.client_id,
+        intended_slot_time=payload.slot_time,
+        signature_b64=payload.signature,
+    )
+    existing = await _existing_tombstone(
+        session,
+        tenant_id=principal.tenant_id,
+        lease_id=lease.id,
+        slot_index=payload.slot_index,
+    )
+    if existing is not None:
+        return JSONResponse(envelope(request, _tombstone_payload(existing)))
+    screenshot = (
+        await session.execute(
+            select(Screenshot).where(
+                Screenshot.tenant_id == principal.tenant_id,
+                Screenshot.device_id == device.id,
+                Screenshot.lease_id == lease.id,
+                Screenshot.slot_index == payload.slot_index,
+            )
+        )
+    ).scalar_one_or_none()
+    now = _now()
+    settings = request.app.state.settings
+    if screenshot is not None:
+        if screenshot.state == "DELETED":
+            pass
+        elif screenshot.state == "EXPIRED" or now > screenshot.visible_after:
+            raise ApiError(
+                403, "window_closed", "The privacy window for this capture has closed."
+            )
+        else:
+            if screenshot.storage_key:
+                storage.delete(settings, screenshot.storage_key)
+            screenshot.storage_key = None
+            screenshot.wrapped_key = None
+            screenshot.state = "DELETED"
+            screenshot.deleted_by_user = True
+            screenshot.deleted_at = now
+            screenshot.deleted_by = principal.user_id
+            session.add(
+                DeletionAudit(
+                    tenant_id=principal.tenant_id,
+                    screenshot_id=screenshot.id,
+                    user_id=principal.user_id,
+                    deleted_at=now,
+                    request_source="AGENT",
+                    blob_confirmed_deleted=True,
+                    embedding_confirmed_deleted=True,
+                )
+            )
+            enqueue(
+                session,
+                event_type="screenshot.deleted",
+                tenant_id=principal.tenant_id,
+                actor_id=principal.user_id,
+                payload={
+                    "screenshot_id": str(screenshot.id),
+                    "user_id": str(screenshot.user_id),
+                    "captured_at": screenshot.captured_at.isoformat(),
+                },
+            )
+    elif now > scheduled + timedelta(hours=settings.privacy_window_hours):
+        raise ApiError(403, "window_closed", "The privacy window for this capture has closed.")
+    tombstone = await _cover_slot(
+        session,
+        tenant_id=principal.tenant_id,
+        lease_id=lease.id,
+        slot_index=payload.slot_index,
+        slot_time=scheduled,
+        user_id=principal.user_id,
+        device_id=device.id,
+        client_id=payload.client_id,
+        screenshot_id=screenshot.id if screenshot is not None else None,
+        source="AGENT",
+        signature=payload.signature,
+        now=now,
+    )
+    await session.commit()
+    return JSONResponse(envelope(request, _tombstone_payload(tombstone)), status_code=201)
 
 
 @router.delete("/screenshots/{screenshot_id}", status_code=204, summary="Delete a screenshot")
@@ -1035,6 +1275,28 @@ async def delete_screenshot(
             "captured_at": screenshot.captured_at.isoformat(),
         },
     )
+    if screenshot.lease_id is not None and screenshot.slot_index is not None:
+        lease = await session.get(CaptureLease, screenshot.lease_id)
+        if (
+            lease is not None
+            and lease.tenant_id == principal.tenant_id
+            and lease.device_id == screenshot.device_id
+        ):
+            slot_time = capture_lease.slot_time(lease, screenshot.slot_index)
+            await _cover_slot(
+                session,
+                tenant_id=principal.tenant_id,
+                lease_id=lease.id,
+                slot_index=screenshot.slot_index,
+                slot_time=slot_time or screenshot.captured_at,
+                user_id=principal.user_id,
+                device_id=lease.device_id,
+                client_id=new_id(),
+                screenshot_id=screenshot.id,
+                source="WEB",
+                signature="",
+                now=now,
+            )
     await session.commit()
     return Response(status_code=204)
 
@@ -1149,6 +1411,32 @@ async def transparency(
             .limit(200)
         )
     ).scalars()
+    gaps = (
+        await session.execute(
+            select(CaptureGap)
+            .where(
+                CaptureGap.tenant_id == principal.tenant_id,
+                CaptureGap.user_id == principal.user_id,
+                CaptureGap.slot_time >= start,
+                CaptureGap.slot_time < end,
+            )
+            .order_by(CaptureGap.slot_time.desc())
+            .limit(200)
+        )
+    ).scalars()
+    capture_deletions = (
+        await session.execute(
+            select(CaptureDeletion)
+            .where(
+                CaptureDeletion.tenant_id == principal.tenant_id,
+                CaptureDeletion.user_id == principal.user_id,
+                CaptureDeletion.slot_time >= start,
+                CaptureDeletion.slot_time < end,
+            )
+            .order_by(CaptureDeletion.slot_time.desc())
+            .limit(200)
+        )
+    ).scalars()
     return JSONResponse(
         envelope(
             request,
@@ -1165,6 +1453,8 @@ async def transparency(
                     for row in deletions
                 ],
                 "sessions": [_session_payload(row) for row in sessions],
+                "capture_gaps": [_gap_payload(row) for row in gaps],
+                "capture_deletions": [_tombstone_payload(row) for row in capture_deletions],
             },
         )
     )

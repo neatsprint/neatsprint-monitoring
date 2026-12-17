@@ -334,3 +334,109 @@ def expected_slot_times(
         if any(start <= moment <= end for start, end in intervals):
             expected.append((index, moment))
     return expected
+
+
+def missing_expected_slots(
+    lease: LeaseLike,
+    sessions: Iterable[tuple[datetime, datetime | None, Iterable[HeartbeatLike]]],
+    covered_slots: Iterable[int],
+) -> list[tuple[int, datetime]]:
+    """Expected slots with neither a capture receipt nor a deletion intent."""
+
+    intervals: list[tuple[datetime, datetime]] = []
+    for started_at, ended_at, heartbeats in sessions:
+        intervals.extend(
+            heartbeat_active_intervals(
+                session_started_at=started_at,
+                session_ended_at=ended_at,
+                heartbeats=heartbeats,
+            )
+        )
+    covered = {int(index) for index in covered_slots}
+    return [
+        (index, moment)
+        for index, moment in expected_slot_times(lease, intervals)
+        if index not in covered
+    ]
+
+
+def deletion_payload(
+    *,
+    tenant_id: UUID,
+    device_id: UUID,
+    user_id: UUID,
+    lease_id: UUID,
+    slot_index: int,
+    client_id: UUID,
+    slot_time: datetime,
+) -> dict[str, object]:
+    return {
+        "action": "DELETE_CAPTURE",
+        "client_id": str(client_id),
+        "device_id": str(device_id),
+        "lease_id": str(lease_id),
+        "slot_index": int(slot_index),
+        "slot_time": canonical_captured_at(slot_time),
+        "tenant_id": str(tenant_id),
+        "user_id": str(user_id),
+    }
+
+
+def canonical_deletion_bytes(payload: dict[str, object]) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+
+
+def validate_deletion_intent(
+    lease: LeaseLike,
+    *,
+    tenant_id: UUID,
+    device_id: UUID,
+    user_id: UUID,
+    public_key_b64: str,
+    slot_index: int,
+    client_id: UUID,
+    intended_slot_time: datetime,
+    signature_b64: str,
+) -> tuple[bytes, datetime, str]:
+    """Validate a signed ``DELETE_CAPTURE`` intent for one lease slot."""
+
+    if (
+        lease.tenant_id != tenant_id
+        or lease.device_id != device_id
+        or lease.user_id != user_id
+    ):
+        raise ApiError(404, "capture_lease_not_found", "Capture lease not found.")
+    scheduled = slot_time(lease, slot_index)
+    if scheduled is None:
+        raise ApiError(422, "capture_slot_invalid", "That capture slot does not exist.")
+    moment = (
+        intended_slot_time
+        if intended_slot_time.tzinfo
+        else intended_slot_time.replace(tzinfo=UTC)
+    )
+    moment = moment.astimezone(UTC)
+    if canonical_captured_at(moment) != canonical_captured_at(scheduled):
+        raise ApiError(
+            422,
+            "capture_slot_invalid",
+            "The deletion intent does not match the scheduled slot time.",
+        )
+    payload = deletion_payload(
+        tenant_id=tenant_id,
+        device_id=device_id,
+        user_id=user_id,
+        lease_id=lease.id,
+        slot_index=slot_index,
+        client_id=client_id,
+        slot_time=scheduled,
+    )
+    canonical = canonical_deletion_bytes(payload)
+    if not signature_valid(public_key_b64, canonical, signature_b64):
+        raise ApiError(
+            422,
+            "capture_deletion_invalid",
+            "The capture deletion intent signature is invalid.",
+        )
+    return canonical, scheduled, receipt_digest(canonical)

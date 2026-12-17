@@ -226,6 +226,122 @@ def test_expected_slots_only_fall_inside_active_intervals() -> None:
     assert capture_lease.expected_slot_times(lease, outside) == []
 
 
+DELETION_CANONICAL = (
+    '{"action":"DELETE_CAPTURE","client_id":"0193a1b2-c3d4-7e5f-8a90-123456789abc",'
+    '"device_id":"44444444-4444-7444-8444-444444444444",'
+    '"lease_id":"11111111-1111-7111-8111-111111111111","slot_index":0,'
+    '"slot_time":"2026-12-17T09:06:32.000Z",'
+    '"tenant_id":"22222222-2222-7222-8222-222222222222",'
+    '"user_id":"33333333-3333-7333-8333-333333333333"}'
+)
+DELETION_SIGNATURE = (
+    "U8OfHpbynYzmYtQevlpEQ6pfKMCflvxtNGt76b0g2BO1crhyJFGEsaXzEA//cZizdpfSzc2v4AnAeyykSFheDA=="
+)
+
+
+def test_deletion_intent_canonical_vector_and_signature_validation() -> None:
+    lease = _lease()
+    scheduled = capture_lease.slot_time(lease, 0)
+    assert scheduled is not None
+    result = capture_lease.validate_deletion_intent(
+        lease,
+        tenant_id=TENANT_ID,
+        device_id=DEVICE_ID,
+        user_id=USER_ID,
+        public_key_b64=PUBLIC_KEY,
+        slot_index=0,
+        client_id=CLIENT_ID,
+        intended_slot_time=scheduled,
+        signature_b64=DELETION_SIGNATURE,
+    )
+    canonical, slot_time, _ = result
+    assert canonical.decode() == DELETION_CANONICAL
+    assert slot_time == scheduled
+
+    with pytest.raises(ApiError) as error:
+        capture_lease.validate_deletion_intent(
+            lease,
+            tenant_id=TENANT_ID,
+            device_id=DEVICE_ID,
+            user_id=USER_ID,
+            public_key_b64=PUBLIC_KEY,
+            slot_index=0,
+            client_id=CLIENT_ID,
+            intended_slot_time=scheduled,
+            signature_b64=base64.b64encode(bytes(64)).decode(),
+        )
+    assert error.value.code == "capture_deletion_invalid"
+
+    with pytest.raises(ApiError) as error:
+        capture_lease.validate_deletion_intent(
+            lease,
+            tenant_id=TENANT_ID,
+            device_id=DEVICE_ID,
+            user_id=USER_ID,
+            public_key_b64=PUBLIC_KEY,
+            slot_index=0,
+            client_id=CLIENT_ID,
+            intended_slot_time=scheduled + timedelta(seconds=1),
+            signature_b64=DELETION_SIGNATURE,
+        )
+    assert error.value.code == "capture_slot_invalid"
+
+
+def test_missing_expected_slots_excludes_receipts_deletions_and_paused_periods() -> None:
+    lease = _lease()
+    slots = dict(capture_lease.iter_slot_times(lease))
+    # Active coverage around slots 0, 1 and 2, plus a sleeping heartbeat.
+    active_start = slots[0] - timedelta(seconds=30)
+    active_end = slots[2] + timedelta(seconds=30)
+    session_started = active_start
+    beats = [
+        SimpleNamespace(
+            recorded_at=slots[0] + timedelta(seconds=30),
+            active_seconds=60,
+            device_state="RUNNING",
+        ),
+        SimpleNamespace(
+            recorded_at=slots[1] + timedelta(seconds=30),
+            active_seconds=60,
+            device_state="RUNNING",
+        ),
+        SimpleNamespace(
+            recorded_at=slots[2] + timedelta(seconds=30),
+            active_seconds=60,
+            device_state="RUNNING",
+        ),
+        SimpleNamespace(
+            recorded_at=active_end + timedelta(seconds=600),
+            active_seconds=60,
+            device_state="SLEEPING",
+        ),
+    ]
+    # Receipt covers slot 0, deletion intent covers slot 2, slot 1 is skipped -> gap.
+    missing = capture_lease.missing_expected_slots(
+        lease, [(session_started, None, beats)], {0, 2}
+    )
+    assert [index for index, _ in missing] == [1]
+
+    # Sleep-only outside coverage creates no missing slots.
+    assert capture_lease.missing_expected_slots(
+        lease,
+        [
+            (
+                session_started,
+                None,
+                [
+                    SimpleNamespace(
+                        recorded_at=active_end + timedelta(seconds=600),
+                        active_seconds=60,
+                        device_state="SLEEPING",
+                    )
+                ],
+            )
+        ],
+        set(),
+    ) == []
+
+
 def test_heartbeat_intervals_ignore_paused_and_sleeping_devices() -> None:
     started = datetime(2026, 12, 17, 9, 0, tzinfo=UTC)
     beats = [
