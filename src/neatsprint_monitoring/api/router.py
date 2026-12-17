@@ -29,6 +29,8 @@ from neatsprint_monitoring.api.schemas import (
 )
 from neatsprint_monitoring.db.models import (
     ActivityHeartbeat,
+    CaptureLease,
+    CaptureReceipt,
     DeletionAudit,
     Device,
     DeviceCommand,
@@ -36,7 +38,7 @@ from neatsprint_monitoring.db.models import (
     Screenshot,
     ScreenshotView,
 )
-from neatsprint_monitoring.services import crypto, storage, worklog
+from neatsprint_monitoring.services import capture_lease, crypto, storage, worklog
 from neatsprint_monitoring.services.team_scope import scope_for_user
 from neatsprint_monitoring.services.upload_guard import validate_upload, virus_scan
 
@@ -113,7 +115,54 @@ def _shot_payload(screenshot: Screenshot, *, now: datetime) -> dict[str, object]
         "content_url": (
             f"/api/v1/monitor/screenshots/{screenshot.id}/content" if active else None
         ),
+        "verification_state": screenshot.verification_state or "LEGACY_UNVERIFIED",
+        "lease_id": str(screenshot.lease_id) if screenshot.lease_id else None,
+        "slot_index": screenshot.slot_index,
+        "client_capture_id": (
+            str(screenshot.client_capture_id) if screenshot.client_capture_id else None
+        ),
     }
+
+
+def _lease_payload(lease: CaptureLease) -> dict[str, object]:
+    return {
+        "id": str(lease.id),
+        "tenant_id": str(lease.tenant_id),
+        "user_id": str(lease.user_id),
+        "device_id": str(lease.device_id),
+        "seed": lease.seed,
+        "issued_at": lease.issued_at.isoformat(),
+        "expires_at": lease.expires_at.isoformat(),
+        "min_interval_seconds": lease.min_interval_seconds,
+        "max_interval_seconds": lease.max_interval_seconds,
+        "max_slots": lease.max_slots,
+        "status": lease.status,
+    }
+
+
+async def _capture_lease(
+    session: AsyncSession,
+    *,
+    tenant_id: UUID,
+    lease_id: UUID,
+    device: Device,
+    lock: bool = False,
+) -> CaptureLease:
+    query = select(CaptureLease).where(
+        CaptureLease.id == lease_id,
+        CaptureLease.tenant_id == tenant_id,
+    )
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    lease = (await session.execute(query)).scalar_one_or_none()
+    if (
+        lease is None
+        or lease.device_id != device.id
+        or lease.user_id != device.user_id
+        or lease.tenant_id != tenant_id
+    ):
+        raise ApiError(404, "capture_lease_not_found", "Capture lease not found.")
+    return lease
 
 
 async def _device(session: AsyncSession, tenant_id: UUID, device_id: UUID) -> Device:
@@ -243,6 +292,66 @@ async def list_devices(
         )
     ).scalars()
     return JSONResponse(envelope(request, [_device_payload(device) for device in rows]))
+
+
+@router.post(
+    "/devices/{device_id}/capture-leases",
+    summary="Issue or renew this device's capture lease",
+)
+async def issue_capture_lease(
+    device_id: UUID,
+    principal: TimerPerm,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    """Return the active lease, or close it and issue a fresh one near expiry (ADR-049)."""
+
+    device = await _device(session, principal.tenant_id, device_id)
+    if device.user_id != principal.user_id or device.status != "ACTIVE":
+        raise ApiError(403, "permission_denied", "That device cannot obtain a capture lease.")
+    settings = request.app.state.settings
+    now = _now()
+    active = (
+        await session.execute(
+            select(CaptureLease)
+            .where(
+                CaptureLease.tenant_id == principal.tenant_id,
+                CaptureLease.device_id == device.id,
+                CaptureLease.status == "ACTIVE",
+            )
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    renew_before = timedelta(minutes=max(1, settings.capture_lease_renew_before_minutes))
+    if active is not None and active.expires_at > now + renew_before:
+        return JSONResponse(envelope(request, _lease_payload(active)))
+    if active is not None:
+        active.status = "CLOSED"
+        active.closed_at = min(now, active.expires_at.astimezone(UTC))
+        await session.flush()
+
+    minimum = max(1, int(settings.capture_min_interval_seconds))
+    maximum = max(minimum, int(settings.capture_max_interval_seconds))
+    expires = now + timedelta(hours=max(1, int(settings.capture_lease_hours)))
+    lease = CaptureLease(
+        id=new_id(),
+        tenant_id=principal.tenant_id,
+        user_id=principal.user_id,
+        device_id=device.id,
+        seed=capture_lease.new_seed(),
+        issued_at=now,
+        expires_at=expires,
+        min_interval_seconds=minimum,
+        max_interval_seconds=maximum,
+        max_slots=capture_lease.max_slots_for(now, expires, minimum),
+        status="ACTIVE",
+        chain_head_hash=capture_lease.GENESIS_HASH,
+        receipt_count=0,
+    )
+    session.add(lease)
+    device.last_seen_at = now
+    await session.commit()
+    return JSONResponse(envelope(request, _lease_payload(lease)))
 
 
 @router.post("/devices/{device_id}/suspend", summary="Suspend a device")
@@ -479,6 +588,12 @@ async def upload_screenshot(
     width: Annotated[int, Form(ge=1, le=20000)],
     height: Annotated[int, Form(ge=1, le=20000)],
     display_index: Annotated[int, Form(ge=0, le=16)] = 0,
+    lease_id: Annotated[UUID | None, Form()] = None,
+    slot_index: Annotated[int | None, Form()] = None,
+    client_capture_id: Annotated[UUID | None, Form()] = None,
+    ciphertext_sha256: Annotated[str | None, Form(max_length=64)] = None,
+    prev_hash: Annotated[str | None, Form(max_length=64)] = None,
+    receipt_signature: Annotated[str | None, Form(max_length=256)] = None,
     file: UploadFile = File(...),
 ) -> Response:
     settings = request.app.state.settings
@@ -510,6 +625,33 @@ async def upload_screenshot(
     validate_upload(body, content_type, max_bytes=settings.screenshot_max_bytes)
     await virus_scan(settings, body)
     content_hash = hashlib.sha256(body).hexdigest()
+
+    lease_present = any(
+        value is not None
+        for value in (
+            lease_id,
+            slot_index,
+            client_capture_id,
+            ciphertext_sha256,
+            prev_hash,
+            receipt_signature,
+        )
+    )
+    leased = lease_present
+    if leased and (
+        lease_id is None
+        or slot_index is None
+        or client_capture_id is None
+        or ciphertext_sha256 is None
+        or prev_hash is None
+        or receipt_signature is None
+    ):
+        raise ApiError(
+            422,
+            "validation_failed",
+            "Lease capture uploads must include every receipt field.",
+        )
+
     replay = await replay_if_seen(
         request,
         principal,
@@ -521,23 +663,124 @@ async def upload_screenshot(
             height,
             display_index,
             content_hash,
+            lease_id,
+            slot_index,
+            client_capture_id,
+            ciphertext_sha256,
+            prev_hash,
+            receipt_signature,
         ),
     )
     if replay is not None:
         return replay
-    existing = (
-        await session.execute(
-            select(Screenshot).where(
-                Screenshot.tenant_id == principal.tenant_id,
-                Screenshot.session_id == monitor_session.id,
-                Screenshot.content_hash == content_hash,
-            )
+
+    verified: capture_lease.VerifiedReceipt | None = None
+    lease: CaptureLease | None = None
+    if leased:
+        assert lease_id is not None
+        assert slot_index is not None
+        assert client_capture_id is not None
+        assert ciphertext_sha256 is not None
+        assert prev_hash is not None
+        assert receipt_signature is not None
+        lease = await _capture_lease(
+            session,
+            tenant_id=principal.tenant_id,
+            lease_id=lease_id,
+            device=device,
         )
-    ).scalar_one_or_none()
-    if existing is not None:
-        response = JSONResponse(envelope(request, _shot_payload(existing, now=now)))
-        await remember_response(request, response)
-        return response
+        if ciphertext_sha256 != ciphertext_sha256.lower() or content_hash != ciphertext_sha256:
+            raise ApiError(
+                422,
+                "capture_receipt_invalid",
+                "The uploaded capture does not match the receipt content hash.",
+            )
+        verified = capture_lease.validate_receipt(
+            lease,
+            tenant_id=principal.tenant_id,
+            device_id=device.id,
+            user_id=principal.user_id,
+            public_key_b64=device.public_key,
+            slot_index=slot_index,
+            client_id=client_capture_id,
+            captured_at=captured,
+            ciphertext_sha256=ciphertext_sha256,
+            prev_hash=prev_hash,
+            signature_b64=receipt_signature,
+            tolerance_seconds=settings.capture_slot_tolerance_seconds,
+        )
+        existing_receipt = (
+            await session.execute(
+                select(CaptureReceipt).where(
+                    CaptureReceipt.tenant_id == principal.tenant_id,
+                    CaptureReceipt.device_id == device.id,
+                    CaptureReceipt.client_capture_id == client_capture_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_receipt is not None:
+            exact = (
+                existing_receipt.lease_id == lease.id
+                and existing_receipt.slot_index == slot_index
+                and existing_receipt.content_hash == content_hash
+                and existing_receipt.prev_hash == prev_hash
+                and existing_receipt.signature == receipt_signature
+                and capture_lease.canonical_captured_at(existing_receipt.captured_at)
+                == capture_lease.canonical_captured_at(verified.captured_at)
+            )
+            if not exact:
+                raise ApiError(
+                    409,
+                    "capture_receipt_duplicate",
+                    "That capture id was already used for a different receipt.",
+                )
+            existing_shot = (
+                await session.execute(
+                    select(Screenshot).where(
+                        Screenshot.tenant_id == principal.tenant_id,
+                        Screenshot.device_id == device.id,
+                        Screenshot.client_capture_id == client_capture_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_shot is None:
+                raise ApiError(
+                    409,
+                    "capture_receipt_duplicate",
+                    "That capture receipt is already recorded.",
+                )
+            response = JSONResponse(envelope(request, _shot_payload(existing_shot, now=now)))
+            await remember_response(request, response)
+            return response
+        slot_receipt = (
+            await session.execute(
+                select(CaptureReceipt).where(
+                    CaptureReceipt.tenant_id == principal.tenant_id,
+                    CaptureReceipt.lease_id == lease.id,
+                    CaptureReceipt.slot_index == slot_index,
+                )
+            )
+        ).scalar_one_or_none()
+        if slot_receipt is not None:
+            raise ApiError(
+                409,
+                "capture_receipt_duplicate",
+                "This capture slot already has a receipt.",
+            )
+    else:
+        existing = (
+            await session.execute(
+                select(Screenshot).where(
+                    Screenshot.tenant_id == principal.tenant_id,
+                    Screenshot.session_id == monitor_session.id,
+                    Screenshot.content_hash == content_hash,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            response = JSONResponse(envelope(request, _shot_payload(existing, now=now)))
+            await remember_response(request, response)
+            return response
 
     day_start = datetime.combine(now.date(), time.min, tzinfo=UTC)
     count = (
@@ -554,6 +797,23 @@ async def upload_screenshot(
     if count >= settings.screenshot_daily_quota:
         raise ApiError(429, "quota_exceeded", "Daily capture quota reached.")
 
+    if leased:
+        assert lease_id is not None
+        assert slot_index is not None
+        assert client_capture_id is not None
+        assert prev_hash is not None
+        assert receipt_signature is not None
+        assert verified is not None
+        locked = await _capture_lease(
+            session,
+            tenant_id=principal.tenant_id,
+            lease_id=lease_id,
+            device=device,
+            lock=True,
+        )
+        capture_lease.validate_chain_order(locked, prev_hash)
+        lease = locked
+
     screenshot_id = new_id()
     envelope_data = crypto.encrypt(body, secret=settings.monitoring_encryption_key)
     key = storage.screenshot_key(str(principal.tenant_id), str(screenshot_id))
@@ -564,7 +824,7 @@ async def upload_screenshot(
         session_id=monitor_session.id,
         user_id=principal.user_id,
         device_id=device.id,
-        captured_at=captured,
+        captured_at=verified.captured_at if verified is not None else captured,
         storage_key=key,
         kms_key_id=envelope_data.key_id,
         wrapped_key=envelope_data.wrapped_key,
@@ -575,10 +835,36 @@ async def upload_screenshot(
         height=height,
         display_index=display_index,
         state="PENDING",
-        visible_after=captured + timedelta(hours=settings.privacy_window_hours),
-        retention_expires_at=captured + timedelta(days=settings.retention_days),
+        visible_after=(verified.captured_at if verified is not None else captured)
+        + timedelta(hours=settings.privacy_window_hours),
+        retention_expires_at=(verified.captured_at if verified is not None else captured)
+        + timedelta(days=settings.retention_days),
+        verification_state="VERIFIED" if verified is not None else "LEGACY_UNVERIFIED",
+        lease_id=lease.id if lease is not None else None,
+        slot_index=slot_index if verified is not None else None,
+        client_capture_id=client_capture_id if verified is not None else None,
     )
     session.add(screenshot)
+    if verified is not None and lease is not None and client_capture_id is not None:
+        session.add(
+            CaptureReceipt(
+                id=new_id(),
+                tenant_id=principal.tenant_id,
+                lease_id=lease.id,
+                user_id=principal.user_id,
+                device_id=device.id,
+                slot_index=slot_index if slot_index is not None else 0,
+                client_capture_id=client_capture_id,
+                screenshot_id=screenshot_id,
+                captured_at=verified.captured_at,
+                content_hash=content_hash,
+                prev_hash=prev_hash or "",
+                receipt_hash=verified.receipt_hash,
+                signature=receipt_signature or "",
+            )
+        )
+        lease.chain_head_hash = verified.receipt_hash
+        lease.receipt_count += 1
     await session.commit()
     response = JSONResponse(
         envelope(request, _shot_payload(screenshot, now=now)), status_code=201
@@ -894,9 +1180,13 @@ async def policy(
             request,
             {
                 "capture_interval_seconds": settings.capture_interval_seconds,
+                "capture_min_interval_seconds": settings.capture_min_interval_seconds,
+                "capture_max_interval_seconds": settings.capture_max_interval_seconds,
+                "capture_lease_hours": settings.capture_lease_hours,
                 "privacy_window_hours": settings.privacy_window_hours,
                 "retention_days": settings.retention_days,
                 "states": ["PENDING", "VISIBLE", "DELETED", "EXPIRED"],
+                "verification_states": ["VERIFIED", "LEGACY_UNVERIFIED"],
             },
         )
     )

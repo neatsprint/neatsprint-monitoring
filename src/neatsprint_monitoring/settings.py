@@ -20,6 +20,11 @@ class Settings(ServiceSettings):
     privacy_window_hours: int = 24
     retention_days: int = 30
     capture_interval_seconds: int = 420
+    capture_min_interval_seconds: int = 180
+    capture_max_interval_seconds: int = 420
+    capture_lease_hours: int = 24
+    capture_lease_renew_before_minutes: int = 60
+    capture_slot_tolerance_seconds: int = 120
     job_interval_seconds: int = 30
     monitoring_encryption_key: str = "dev-monitoring-key-change-me"
     clamav_host: str | None = None

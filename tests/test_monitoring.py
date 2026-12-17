@@ -108,6 +108,26 @@ def test_pending_capture_is_deletable_only_inside_window() -> None:
     assert after_window["can_delete"] is False
 
 
+def test_legacy_capture_is_unverified_and_lease_capture_can_be_verified() -> None:
+    now = datetime(2026, 11, 24, 10, 0, tzinfo=UTC)
+    legacy = _shot_payload(_screenshot(), now=now)
+    assert legacy["verification_state"] == "LEGACY_UNVERIFIED"
+    assert legacy["lease_id"] is None
+    assert legacy["slot_index"] is None
+    verified = _shot_payload(
+        _screenshot(
+            verification_state="VERIFIED",
+            lease_id=uuid4(),
+            slot_index=3,
+            client_capture_id=uuid4(),
+        ),
+        now=now,
+    )
+    assert verified["verification_state"] == "VERIFIED"
+    assert verified["slot_index"] == 3
+    assert verified["client_capture_id"] is not None
+
+
 def test_deleted_capture_hides_content() -> None:
     screenshot = _screenshot(
         state="DELETED",
