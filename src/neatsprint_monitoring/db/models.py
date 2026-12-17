@@ -18,6 +18,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -26,6 +27,8 @@ DEVICE_STATES = ("ACTIVE", "SUSPENDED", "REVOKED")
 SESSION_STATES = ("ACTIVE", "STOPPED")
 SCREENSHOT_STATES = ("PENDING", "VISIBLE", "DELETED", "EXPIRED")
 COMMAND_TYPES = ("SUSPEND", "REVOKE", "WIPE")
+LEASE_STATES = ("ACTIVE", "CLOSED")
+SCREENSHOT_VERIFICATION_STATES = ("VERIFIED", "LEGACY_UNVERIFIED")
 
 
 class Device(Base, TenantMixin, TimestampMixin):
@@ -76,6 +79,69 @@ class MonitoringSession(Base, TenantMixin, TimestampMixin):
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="ACTIVE")
 
 
+class CaptureLease(Base, TenantMixin, TimestampMixin):
+    __tablename__ = "capture_leases"
+    __table_args__ = (
+        Index(
+            "ux_capture_lease_active_device",
+            "tenant_id",
+            "device_id",
+            unique=True,
+            postgresql_where=text("status = 'ACTIVE'"),
+        ),
+        Index("ix_capture_leases_device", "tenant_id", "device_id", "status"),
+        CheckConstraint("status IN ('ACTIVE','CLOSED')", name="ck_capture_lease_status"),
+        CheckConstraint("max_slots > 0", name="ck_capture_lease_slots"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=new_id
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    device_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("devices.id", ondelete="CASCADE"), nullable=False
+    )
+    seed: Mapped[str] = mapped_column(String(64), nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    min_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_interval_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_slots: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="ACTIVE")
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    chain_head_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="0" * 64)
+    receipt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class CaptureReceipt(Base, TenantMixin, TimestampMixin):
+    __tablename__ = "capture_receipts"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "lease_id", "slot_index", name="uq_capture_receipt_slot"),
+        UniqueConstraint(
+            "tenant_id", "device_id", "client_capture_id", name="uq_capture_receipt_client"
+        ),
+        UniqueConstraint("tenant_id", "receipt_hash", name="uq_capture_receipt_hash"),
+        Index("ix_capture_receipts_lease", "tenant_id", "lease_id", "slot_index"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=new_id
+    )
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("capture_leases.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    device_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    slot_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    client_capture_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    screenshot_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    captured_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    receipt_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    signature: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class Screenshot(Base, TenantMixin, TimestampMixin):
     __tablename__ = "screenshots"
     __table_args__ = (
@@ -85,6 +151,10 @@ class Screenshot(Base, TenantMixin, TimestampMixin):
         CheckConstraint(
             "deleted_by_user = false OR (storage_key IS NULL AND wrapped_key IS NULL)",
             name="ck_deleted_has_no_blob",
+        ),
+        CheckConstraint(
+            "verification_state IN ('VERIFIED','LEGACY_UNVERIFIED')",
+            name="ck_shot_verification_state",
         ),
     )
 
@@ -116,6 +186,12 @@ class Screenshot(Base, TenantMixin, TimestampMixin):
     retention_expires_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )
+    verification_state: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="LEGACY_UNVERIFIED", server_default="LEGACY_UNVERIFIED"
+    )
+    lease_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    slot_index: Mapped[int | None] = mapped_column(Integer)
+    client_capture_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True))
 
 
 class ActivityHeartbeat(Base, TenantMixin):
