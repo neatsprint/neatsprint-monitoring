@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -24,3 +25,11 @@ class Heartbeat(BaseModel):
 
 class DeviceCommandRequest(BaseModel):
     type: str = Field(pattern="^(SUSPEND|RESUME|REVOKE|WIPE)$")
+
+
+class CaptureDeletionIntentIn(BaseModel):
+    lease_id: UUID
+    slot_index: int = Field(ge=0)
+    client_id: UUID
+    slot_time: datetime
+    signature: str = Field(min_length=32, max_length=256)

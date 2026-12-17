@@ -18,6 +18,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from neatsprint_monitoring.db.models import (
     ActivityHeartbeat,
+    CaptureDeletion,
+    CaptureGap,
     CaptureLease,
     CaptureReceipt,
     Device,
@@ -174,6 +176,18 @@ async def internal_erase_user(
         await session.execute(
             delete(ScreenshotView).where(ScreenshotView.screenshot_id.in_(screenshot_ids))
         )
+    await session.execute(
+        delete(CaptureGap).where(
+            CaptureGap.tenant_id == tenant_id,
+            CaptureGap.user_id == user_id,
+        )
+    )
+    await session.execute(
+        delete(CaptureDeletion).where(
+            CaptureDeletion.tenant_id == tenant_id,
+            CaptureDeletion.user_id == user_id,
+        )
+    )
     await session.execute(
         delete(CaptureReceipt).where(
             CaptureReceipt.tenant_id == tenant_id,

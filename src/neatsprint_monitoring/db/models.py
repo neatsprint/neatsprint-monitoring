@@ -111,6 +111,7 @@ class CaptureLease(Base, TenantMixin, TimestampMixin):
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     chain_head_hash: Mapped[str] = mapped_column(String(64), nullable=False, default="0" * 64)
     receipt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class CaptureReceipt(Base, TenantMixin, TimestampMixin):
@@ -140,6 +141,63 @@ class CaptureReceipt(Base, TenantMixin, TimestampMixin):
     prev_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     receipt_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     signature: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class CaptureDeletion(Base, TenantMixin, TimestampMixin):
+    __tablename__ = "capture_deletions"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "lease_id", "slot_index", name="uq_capture_deletion_slot"),
+        UniqueConstraint(
+            "tenant_id", "device_id", "client_id", name="uq_capture_deletion_client"
+        ),
+        Index("ix_capture_deletions_user", "tenant_id", "user_id", "slot_time"),
+        CheckConstraint(
+            "request_source IN ('AGENT','WEB')", name="ck_capture_deletion_source"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=new_id
+    )
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("capture_leases.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    device_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    slot_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    client_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    screenshot_id: Mapped[uuid.UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    slot_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    deleted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    request_source: Mapped[str] = mapped_column(String(16), nullable=False)
+    signature: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    blob_confirmed_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    embedding_confirmed_deleted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True
+    )
+
+
+class CaptureGap(Base, TenantMixin, TimestampMixin):
+    __tablename__ = "capture_gaps"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "lease_id", "slot_index", name="uq_capture_gap_slot"),
+        Index("ix_capture_gaps_user", "tenant_id", "user_id", "slot_time"),
+        Index("ix_capture_gaps_lease", "tenant_id", "lease_id", "slot_time"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), primary_key=True, default=new_id
+    )
+    lease_id: Mapped[uuid.UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("capture_leases.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    device_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    slot_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    slot_time: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reason: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="MISSING_CAPTURE", server_default="MISSING_CAPTURE"
+    )
 
 
 class Screenshot(Base, TenantMixin, TimestampMixin):
