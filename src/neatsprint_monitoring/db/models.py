@@ -29,6 +29,7 @@ SCREENSHOT_STATES = ("PENDING", "VISIBLE", "DELETED", "EXPIRED")
 COMMAND_TYPES = ("SUSPEND", "REVOKE", "WIPE")
 LEASE_STATES = ("ACTIVE", "CLOSED")
 SCREENSHOT_VERIFICATION_STATES = ("VERIFIED", "LEGACY_UNVERIFIED")
+TRUST_LEVELS = ("STANDARD", "MANAGED")
 
 
 class Device(Base, TenantMixin, TimestampMixin):
@@ -38,6 +39,9 @@ class Device(Base, TenantMixin, TimestampMixin):
             "tenant_id", "user_id", "fingerprint_hash", name="uq_device_fingerprint"
         ),
         Index("ix_devices_user", "tenant_id", "user_id", "status"),
+        CheckConstraint(
+            "trust_level IN ('STANDARD','MANAGED')", name="ck_device_trust_level"
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -52,6 +56,15 @@ class Device(Base, TenantMixin, TimestampMixin):
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     wipe_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # ADR-049 agent policy observability: self-reported version, last heartbeat, last decision
+    # and the administrative trust tier (MANAGED enrollment workflow lands in IMP-AGT-06).
+    agent_version: Mapped[str | None] = mapped_column(String(32))
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    policy_state: Mapped[str | None] = mapped_column(String(24))
+    policy_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    trust_level: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="STANDARD", server_default="STANDARD"
+    )
 
 
 class MonitoringSession(Base, TenantMixin, TimestampMixin):
