@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from cryptography.exceptions import InvalidTag
 from neatsprint_lib.errors import ApiError
 
-from neatsprint_monitoring.api.router import _ensure_device_reusable, _shot_payload
+from neatsprint_monitoring.api.router import (
+    _ensure_device_reusable,
+    _range,
+    _shot_payload,
+)
 from neatsprint_monitoring.db.models import Device, Screenshot
 from neatsprint_monitoring.services import crypto
 from neatsprint_monitoring.services.jobs import promote_available
@@ -52,6 +57,18 @@ def _device(status: str) -> Device:
         fingerprint_hash="hash",
         status=status,
     )
+
+
+def test_range_uses_tenant_timezone_for_day_boundaries() -> None:
+    from datetime import date
+
+    start, end = _range(
+        date(2026, 12, 19),
+        date(2026, 12, 19),
+        ZoneInfo("Asia/Colombo"),
+    )
+    assert start == datetime(2026, 12, 18, 18, 30, tzinfo=UTC)
+    assert end == datetime(2026, 12, 19, 18, 30, tzinfo=UTC)
 
 
 def test_revoked_device_cannot_reregister() -> None:

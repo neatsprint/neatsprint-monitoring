@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Annotated
 from uuid import UUID
 
@@ -44,6 +44,7 @@ from neatsprint_monitoring.db.models import (
 )
 from neatsprint_monitoring.services import agent_policy, capture_lease, crypto, storage, worklog
 from neatsprint_monitoring.services.team_scope import scope_for_user
+from neatsprint_monitoring.services.tenant_time import tenant_timezone
 from neatsprint_monitoring.services.upload_guard import validate_upload, virus_scan
 
 router = APIRouter(tags=["monitor"])
@@ -296,15 +297,29 @@ def _queue_command(
     )
 
 
-def _range(from_date: date | None, to_date: date | None) -> tuple[datetime, datetime]:
-    end_day = to_date or _now().date()
+def _range(
+    from_date: date | None,
+    to_date: date | None,
+    tz: tzinfo = UTC,
+) -> tuple[datetime, datetime]:
+    end_day = to_date or _now().astimezone(tz).date()
     start_day = from_date or (end_day - timedelta(days=6))
     if start_day > end_day:
         raise ApiError(422, "validation_failed", "The start date must precede the end date.")
     return (
-        datetime.combine(start_day, time.min, tzinfo=UTC),
-        datetime.combine(end_day + timedelta(days=1), time.min, tzinfo=UTC),
+        datetime.combine(start_day, time.min, tzinfo=tz).astimezone(UTC),
+        datetime.combine(end_day + timedelta(days=1), time.min, tzinfo=tz).astimezone(UTC),
     )
+
+
+async def _range_for(
+    request: Request,
+    tenant_id: UUID,
+    from_date: date | None,
+    to_date: date | None,
+) -> tuple[datetime, datetime]:
+    tz = await tenant_timezone(request, tenant_id)
+    return _range(from_date, to_date, tz)
 
 
 async def _scoped_user_ids(
@@ -1066,7 +1081,7 @@ async def my_screenshots(
     from_date: date | None = Query(default=None, alias="from"),
     to_date: date | None = Query(default=None, alias="to"),
 ) -> JSONResponse:
-    start, end = _range(from_date, to_date)
+    start, end = await _range_for(request, principal.tenant_id, from_date, to_date)
     query = select(Screenshot).where(
         Screenshot.tenant_id == principal.tenant_id,
         Screenshot.user_id == principal.user_id,
@@ -1097,7 +1112,7 @@ async def manager_screenshots(
     from_date: date | None = Query(default=None, alias="from"),
     to_date: date | None = Query(default=None, alias="to"),
 ) -> JSONResponse:
-    start, end = _range(from_date, to_date)
+    start, end = await _range_for(request, principal.tenant_id, from_date, to_date)
     now = _now()
     query = select(Screenshot).where(
         Screenshot.tenant_id == principal.tenant_id,
@@ -1251,7 +1266,7 @@ async def manager_capture_gaps(
     from_date: date | None = Query(default=None, alias="from"),
     to_date: date | None = Query(default=None, alias="to"),
 ) -> JSONResponse:
-    start, end = _range(from_date, to_date)
+    start, end = await _range_for(request, principal.tenant_id, from_date, to_date)
     query = select(CaptureGap).where(
         CaptureGap.tenant_id == principal.tenant_id,
         CaptureGap.slot_time >= start,
@@ -1544,7 +1559,7 @@ async def manager_sessions(
     from_date: date | None = Query(default=None, alias="from"),
     to_date: date | None = Query(default=None, alias="to"),
 ) -> JSONResponse:
-    start, end = _range(from_date, to_date)
+    start, end = await _range_for(request, principal.tenant_id, from_date, to_date)
     query = select(MonitoringSession).where(
         MonitoringSession.tenant_id == principal.tenant_id,
         MonitoringSession.started_at >= start,
@@ -1571,7 +1586,7 @@ async def transparency(
     from_date: date | None = Query(default=None, alias="from"),
     to_date: date | None = Query(default=None, alias="to"),
 ) -> JSONResponse:
-    start, end = _range(from_date, to_date)
+    start, end = await _range_for(request, principal.tenant_id, from_date, to_date)
     now = _now()
     captures = (
         await session.execute(
