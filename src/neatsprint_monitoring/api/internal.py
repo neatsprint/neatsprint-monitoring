@@ -28,7 +28,7 @@ from neatsprint_monitoring.db.models import (
     Screenshot,
     ScreenshotView,
 )
-from neatsprint_monitoring.services import storage
+from neatsprint_monitoring.services import device_trust, storage
 
 router = APIRouter(prefix="/internal", tags=["internal"])
 AdminSession = Annotated[AsyncSession, Depends(get_session)]
@@ -139,6 +139,8 @@ async def internal_device(
                 "platform": device.platform,
                 "public_key": device.public_key,
                 "status": device.status,
+                "trust_level": device_trust.device_trust_level(device),
+                "agent_version": device.agent_version,
             }
         }
     )

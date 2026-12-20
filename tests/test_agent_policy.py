@@ -20,6 +20,7 @@ def _payload(**overrides: object) -> dict[str, object]:
         "status": "LOG_ONLY",
         "enforced": False,
         "allowed": True,
+        "require_managed_devices": False,
     }
     values.update(overrides)
     return values
@@ -110,7 +111,11 @@ def test_decision_transitions_and_upgrade_error() -> None:
     decision = agent_policy.PolicyDecision.from_payload(_payload())
     assert decision.tenant_min_version == "1.2.0"
     assert decision.enforce_tenant_version is False
+    assert decision.require_managed_devices is False
     assert decision.after_payload("monitor.session.start")["status"] == "LOG_ONLY"
+    managed = agent_policy.PolicyDecision.from_payload(_payload(require_managed_devices=True))
+    assert managed.require_managed_devices is True
+    assert managed.after_payload("monitor.session.start")["require_managed_devices"] is True
 
     assert agent_policy.transition_is_notable(None, "LOG_ONLY") is True
     assert agent_policy.transition_is_notable("LOG_ONLY", "LOG_ONLY") is False
