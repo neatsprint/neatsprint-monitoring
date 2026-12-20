@@ -35,6 +35,7 @@ class PolicyDecision:
     tenant_min_version: str | None
     enforce_tenant_version: bool
     platform_min_version: str | None
+    require_managed_devices: bool = False
 
     @classmethod
     def from_payload(cls, data: dict[str, Any]) -> PolicyDecision:
@@ -61,6 +62,7 @@ class PolicyDecision:
                 if data.get("platform_min_version") is not None
                 else None
             ),
+            require_managed_devices=bool(data.get("require_managed_devices", False)),
         )
 
     @property
@@ -83,6 +85,7 @@ class PolicyDecision:
             "tenant_min_version": self.tenant_min_version,
             "enforce_tenant_version": self.enforce_tenant_version,
             "platform_min_version": self.platform_min_version,
+            "require_managed_devices": self.require_managed_devices,
         }
 
 

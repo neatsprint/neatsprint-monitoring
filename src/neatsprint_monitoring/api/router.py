@@ -26,6 +26,7 @@ from neatsprint_monitoring import metrics
 from neatsprint_monitoring.api.schemas import (
     CaptureDeletionIntentIn,
     DeviceRegister,
+    DeviceTrustUpdate,
     Heartbeat,
     SessionStart,
 )
@@ -42,7 +43,14 @@ from neatsprint_monitoring.db.models import (
     Screenshot,
     ScreenshotView,
 )
-from neatsprint_monitoring.services import agent_policy, capture_lease, crypto, storage, worklog
+from neatsprint_monitoring.services import (
+    agent_policy,
+    capture_lease,
+    crypto,
+    device_trust,
+    storage,
+    worklog,
+)
 from neatsprint_monitoring.services.team_scope import scope_for_user
 from neatsprint_monitoring.services.tenant_time import tenant_timezone
 from neatsprint_monitoring.services.upload_guard import validate_upload, virus_scan
@@ -447,6 +455,11 @@ async def issue_capture_lease(
     if not agent_policy_decision.allowed:
         await session.commit()
         raise agent_policy.upgrade_error(agent_policy_decision)
+    if agent_policy_decision.require_managed_devices and not device_trust.device_is_managed(
+        device
+    ):
+        await session.commit()
+        raise device_trust.managed_device_error()
     active = (
         await session.execute(
             select(CaptureLease)
@@ -653,7 +666,13 @@ async def start_monitoring(
         if not decision.allowed:
             await session.commit()
             raise agent_policy.upgrade_error(decision)
+        if decision.require_managed_devices and not device_trust.device_is_managed(device):
+            await session.commit()
+            raise device_trust.managed_device_error()
     else:
+        tenant_policy = await agent_policy.fetch_policy(request, principal.tenant_id, None)
+        if tenant_policy.require_managed_devices:
+            raise device_trust.managed_device_error()
         decision = None
     existing = (
         await session.execute(
@@ -722,6 +741,13 @@ async def heartbeat(
         if not decision.allowed:
             await session.commit()
             raise agent_policy.upgrade_error(decision)
+        if decision.require_managed_devices and not device_trust.device_is_managed(device):
+            await session.commit()
+            raise device_trust.managed_device_error()
+    else:
+        tenant_policy = await agent_policy.fetch_policy(request, principal.tenant_id, None)
+        if tenant_policy.require_managed_devices:
+            raise device_trust.managed_device_error()
     session.add(
         ActivityHeartbeat(
             tenant_id=principal.tenant_id,
@@ -1250,11 +1276,75 @@ async def admin_devices(
                     "platform_min_version": policy.platform_min_version,
                     "effective_min_version": policy.effective_min_version,
                     "configured": policy.effective_min_version is not None,
+                    "require_managed_devices": policy.require_managed_devices,
                 },
                 "devices": items,
             },
         )
     )
+
+
+@router.post(
+    "/admin/devices/{device_id}/trust",
+    summary="Approve or revoke the managed-device trust tier",
+)
+async def update_device_trust(
+    device_id: UUID,
+    payload: DeviceTrustUpdate,
+    principal: DeviceManage,
+    request: Request,
+    session: SessionDep,
+) -> JSONResponse:
+    """Administrator approval/revocation of MANAGED trust (ADR-049, IMP-AGT-06)."""
+
+    device = await _device(session, principal.tenant_id, device_id)
+    if device.status == "REVOKED":
+        raise ApiError(409, "device_revoked", "A revoked device cannot be approved.")
+    previous = device_trust.device_trust_level(device)
+    requested = payload.trust_level
+    if requested == "MANAGED" and payload.reason is not None and payload.reason.strip() == "":
+        raise ApiError(422, "validation_failed", "The reason cannot be blank.")
+    if previous == requested:
+        return JSONResponse(envelope(request, _device_payload(device)))
+    device.trust_level = requested
+    action = "device.trust_approved" if requested == "MANAGED" else "device.trust_revoked"
+    before = {
+        "trust_level": previous,
+        "fingerprint_hash": device.fingerprint_hash,
+        "device_name": device.name,
+        "status": device.status,
+    }
+    after = {
+        "trust_level": requested,
+        "fingerprint_hash": device.fingerprint_hash,
+        "device_name": device.name,
+        "status": device.status,
+        "reason": payload.reason,
+        "request_action": "monitor.admin.device_trust",
+    }
+    enqueue(
+        session,
+        event_type="device.trust_changed",
+        tenant_id=principal.tenant_id,
+        actor_id=principal.user_id,
+        payload={
+            "device_id": str(device.id),
+            "user_id": str(device.user_id),
+            "previous_trust_level": previous,
+            **after,
+        },
+    )
+    await session.commit()
+    await device_trust.send_trust_audit(
+        request,
+        tenant_id=principal.tenant_id,
+        actor_id=principal.user_id,
+        device_id=device.id,
+        action=action,
+        before=before,
+        after=after,
+    )
+    return JSONResponse(envelope(request, _device_payload(device)))
 
 
 @router.get("/capture-gaps", summary="Manager capture gaps")
